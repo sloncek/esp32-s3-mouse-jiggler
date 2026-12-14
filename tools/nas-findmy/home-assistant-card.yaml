@@ -1,0 +1,14 @@
+type: vertical-stack
+cards:
+  - type: map
+    entities:
+      - device_tracker.esp32_jiggler
+    hours_to_show: 72
+    default_zoom: 14
+  - type: entities
+    title: ESP32 Jiggler
+    entities:
+      - entity: device_tracker.esp32_jiggler
+      - entity: sensor.esp32_jiggler_last_seen
+      - entity: sensor.esp32_jiggler_accuracy
+      - entity: sensor.esp32_jiggler_battery

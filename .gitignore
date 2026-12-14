@@ -1,0 +1,9 @@
+config.local.h
+**/data/
+**/.env
+**/.venv/
+**/__pycache__/
+*.bin
+*.elf
+*.map
+.DS_Store

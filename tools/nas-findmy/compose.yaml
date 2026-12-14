@@ -1,0 +1,30 @@
+services:
+  anisette:
+    image: dadoum/anisette-v3-server:latest
+    container_name: anisette
+    restart: unless-stopped
+    volumes:
+      - anisette-data:/home/Alcoholic/.config/anisette-v3
+    networks:
+      - findmy
+
+  macless-haystack:
+    image: christld/macless-haystack:latest
+    container_name: macless-haystack
+    restart: unless-stopped
+    depends_on:
+      - anisette
+    ports:
+      - "${NAS_LAN_IP:-127.0.0.1}:6176:6176"
+    volumes:
+      - haystack-data:/app/endpoint/data
+    networks:
+      - findmy
+
+networks:
+  findmy:
+    name: mh-network
+
+volumes:
+  anisette-data:
+  haystack-data:
