@@ -65,7 +65,9 @@ passwords. The file is ignored by Git and is never intended for publication.
 
 ### 3. Flash
 
-Copy the release key public bytes into `config.local.h`, then open:
+Copy the release key public bytes into `config.local.h`.
+
+Open:
 
 ```text
 firmware/esp32_s3_mouse_jiggler/esp32_s3_mouse_jiggler.ino

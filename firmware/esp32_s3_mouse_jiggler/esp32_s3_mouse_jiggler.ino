@@ -35,6 +35,7 @@ constexpr char AP_SSID[] = "ESP32-MouseJiggler";
 constexpr uint32_t AP_RETRY_DELAY_MS = 30UL * 60UL * 1000UL;
 constexpr size_t FIND_MY_KEY_SIZE = 28;
 constexpr size_t SYSTEM_LOG_SIZE = 40;
+constexpr size_t MAX_ADMIN_SESSIONS = 6;
 constexpr uint8_t BLE_MOUSE_REPORT_ID = 1;
 constexpr size_t MAX_DEVICE_LABEL_LENGTH = 24;
 
@@ -126,6 +127,12 @@ String selectedBluetoothTargets;
 String connectedBleAddresses[3];
 String deviceHostname = "esp32-mouse-jiggler";
 String csrfToken;
+struct AdminSession {
+  String token;
+  String identity;
+  unsigned long expiresAt = 0;
+};
+AdminSession adminSessions[MAX_ADMIN_SESSIONS];
 
 constexpr unsigned long fnv1a(const char *text) {
   unsigned long hash = 2166136261UL;
@@ -200,6 +207,13 @@ struct __attribute__((packed)) BluetoothMouseReport {
 
 String transparentDeviceName() {
   return String("ESP32 ") + customDeviceLabel;
+}
+
+String normalizeEmail(const String &value) {
+  String normalized = value;
+  normalized.toLowerCase();
+  normalized.trim();
+  return normalized;
 }
 
 bool bluetoothTargetSelected(const String &address) {
@@ -1087,18 +1101,21 @@ void sendControlPage() {
 }
 
 bool authenticateRequest() {
+  if (hasAdminSession()) {
+    if (server.method() == HTTP_GET ||
+        server.header("X-CSRF-Token") == csrfToken) {
+      return true;
+    }
+    server.send(403, "text/plain; charset=utf-8",
+                "CSRF token ne obstaja ali ni veljaven.");
+    return false;
+  }
   if (server.header("Authorization").startsWith("Basic ")) {
     server.requestAuthentication(DIGEST_AUTH, "Nastavitve miške",
                                  "Uporabi Digest prijavo.");
     return false;
   }
   if (server.authenticate(WEB_USERNAME, WEB_PASSWORD)) {
-    if (!accessPointActive) {
-      server.send(409, "text/plain; charset=utf-8",
-                  "Administracija je dovoljena samo prek rezervne Wi-Fi "
-                  "tocke naprave.");
-      return false;
-    }
     if (server.method() != HTTP_GET &&
         server.header("X-CSRF-Token") != csrfToken) {
       server.send(403, "text/plain; charset=utf-8",
@@ -1111,6 +1128,94 @@ bool authenticateRequest() {
   server.requestAuthentication(DIGEST_AUTH, "Nastavitve miške",
                                "Uporabniško ime ali geslo ni pravilno.");
   return false;
+}
+
+void sendLoginPage() {
+  server.send(
+      200, "text/html; charset=utf-8",
+      "<!doctype html><html lang=sl><meta charset=utf-8>"
+      "<meta name=viewport content='width=device-width,initial-scale=1'>"
+      "<title>Prijava</title>"
+      "<style>body{font:16px system-ui;display:grid;min-height:100vh;"
+      "place-items:center;margin:0;background:#eef3f7;color:#17202a}"
+      "main{width:min(24rem,90vw);background:white;padding:1.5rem;"
+      "border-radius:.6rem;box-shadow:0 .3rem 1rem #0a23341f}"
+      "input,button{box-sizing:border-box;width:100%;padding:.75rem;"
+      "margin:.35rem 0 1rem;font:inherit}button{border:0;border-radius:.4rem;"
+      "color:white;background:#1688c9;font-weight:700}</style>"
+      "<main><h1>Nastavitve miške</h1>"
+      "<form method=post action=/login>"
+      "<label>Uporabniško ime<input name=username autocomplete=username required></label>"
+      "<label>Geslo<input name=password type=password autocomplete=current-password required></label>"
+      "<button type=submit>Prijava</button></form></main></html>");
+}
+
+bool hasAdminSession() {
+  const String cookie = server.header("Cookie");
+  for (const AdminSession &session : adminSessions) {
+    if (session.token.isEmpty() ||
+        static_cast<long>(millis() - session.expiresAt) >= 0) {
+      continue;
+    }
+    if (cookie.indexOf("admin_session=" + session.token) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void establishAdminSession() {
+  size_t target = 0;
+  unsigned long oldest = ULONG_MAX;
+  for (size_t index = 0; index < MAX_ADMIN_SESSIONS; ++index) {
+    if (adminSessions[index].token.isEmpty() ||
+        static_cast<long>(millis() - adminSessions[index].expiresAt) >= 0) {
+      target = index;
+      break;
+    }
+    if (adminSessions[index].expiresAt < oldest) {
+      oldest = adminSessions[index].expiresAt;
+      target = index;
+    }
+  }
+  String token;
+  for (size_t index = 0; index < 20; ++index) {
+    const uint8_t value = esp_random() & 0xff;
+    token += "0123456789ABCDEF"[value >> 4];
+    token += "0123456789ABCDEF"[value & 0x0f];
+  }
+  adminSessions[target].token = token;
+  adminSessions[target].identity = WEB_USERNAME;
+  adminSessions[target].expiresAt = millis() + 8UL * 60UL * 60UL * 1000UL;
+  server.sendHeader(
+      "Set-Cookie",
+      "admin_session=" + token +
+          "; Path=/; HttpOnly; SameSite=Strict");
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleLogin() {
+  if (server.method() == HTTP_GET) {
+    if (hasAdminSession()) {
+      server.sendHeader("Location", "/");
+      server.send(303);
+    } else {
+      sendLoginPage();
+    }
+    return;
+  }
+  if (server.arg("username") != WEB_USERNAME ||
+      server.arg("password") != WEB_PASSWORD) {
+    server.send(
+        401, "text/html; charset=utf-8",
+        "<!doctype html><meta charset=utf-8><h1>Prijava ni uspela</h1>"
+        "<p>Uporabniško ime ali geslo ni pravilno.</p>"
+        "<p><a href=/login>Poskusi znova</a></p>");
+    return;
+  }
+  establishAdminSession();
 }
 
 bool requireFallbackAccessPoint() {
@@ -1916,11 +2021,6 @@ void handleReboot() {
 void handleFirmwareUpload() {
   HTTPUpload &upload = server.upload();
 
-  if (!accessPointActive) {
-    server.send(409, "text/plain; charset=utf-8",
-                "OTA je dovoljen samo prek rezervne Wi-Fi tocke.");
-    return;
-  }
   if (upload.status == UPLOAD_FILE_START) {
     firmwareTransferActive = true;
     logEvent("INFO", "OTA posodobitev se je zacela.");
@@ -2063,8 +2163,9 @@ void setup() {
     csrfToken += "0123456789ABCDEF"[value >> 4];
     csrfToken += "0123456789ABCDEF"[value & 0x0f];
   }
-  static const char *collectedHeaders[] = {"X-CSRF-Token"};
-  server.collectHeaders(collectedHeaders, 1);
+  static const char *collectedHeaders[] = {
+      "X-CSRF-Token", "Cookie", "Authorization"};
+  server.collectHeaders(collectedHeaders, 3);
   static_assert(sizeof(OTA_PUBLIC_KEY_DER) > 64,
                 "Configure a valid ECDSA public key in config.local.h.");
   logEvent("INFO", "Zagon firmware " + String(ESP.getSdkVersion()));
@@ -2158,10 +2259,14 @@ void setup() {
   connectToConfiguredWifi();
 
   server.on("/", HTTP_GET, []() {
-    if (authenticateRequest()) {
+    if (hasAdminSession()) {
       sendControlPage();
+    } else {
+      sendLoginPage();
     }
   });
+  server.on("/login", HTTP_GET, handleLogin);
+  server.on("/login", HTTP_POST, handleLogin);
   server.on("/toggle", HTTP_POST, handleToggle);
   server.on("/api/toggle", HTTP_POST, handleToggle);
   server.on("/settings", HTTP_POST, handleJigglerSettings);

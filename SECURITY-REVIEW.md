@@ -14,6 +14,7 @@ macless-haystack/Home Assistant helper tooling.
 | 2 | High | Resolved with trust boundary | OTA accepts only signed ECDSA P-256 firmware. Administration and OTA mutations are restricted to the active fallback AP, with Digest authentication and a per-boot CSRF token. Plain HTTP must only be used on that trusted provisioning radio. |
 | 3 | Medium | Resolved | State-changing routes require `X-CSRF-Token`; normal forms and live APIs attach it. |
 | 4 | Medium | Resolved | Docker images and the Home Assistant integration are installed from reviewed immutable content with SHA-256 verification. |
+| 5 | Medium | Accepted limitation | Local browser sessions still use plaintext station-LAN HTTP; they are short-lived, CSRF-protected, and must not be exposed beyond a trusted LAN. |
 
 ## Trust boundary
 
