@@ -1,6 +1,6 @@
 services:
   anisette:
-    image: dadoum/anisette-v3-server:latest
+    image: dadoum/anisette-v3-server@sha256:270729f9d47c46d6309e7458655ae8a0ac19409042ecafaaf11a80a71fa1e8dc
     container_name: anisette
     restart: unless-stopped
     volumes:
@@ -9,7 +9,7 @@ services:
       - findmy
 
   macless-haystack:
-    image: christld/macless-haystack:latest
+    image: christld/macless-haystack@sha256:2793fdd698c51488c70b60fe4c359831679df8ccba540a95bd3c6a461b5d5d45
     container_name: macless-haystack
     restart: unless-stopped
     depends_on:

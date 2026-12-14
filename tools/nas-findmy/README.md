@@ -54,12 +54,17 @@ docker compose ps
 ```
 
 Končna točka je `http://LAN-IP-NAS-A:6176`. Ne objavi je neposredno na internet.
+Pred uporabo konfiguriraj v endpointovi `data/config.ini` oba parametra
+`endpoint_user` in `endpoint_pass` z naključnimi, različnimi poverilnicami ter
+omeji dostop do vrat `6176` na IP Home Assistanta. Integraciji nato posreduj
+ti poverilnici.
 
 ## 4. Poveži Home Assistant
 
-1. V HACS dodaj repozitorij
-   `https://github.com/ketan21/ha-macless-haystack` kot integracijo.
-2. Namesti **Macless Haystack** in ponovno zaženi Home Assistant.
+1. Prenesi integracijo prek pinjenega skripta, ki preveri SHA-256:
+   `./install-ha-integration.sh /pot/do/home-assistant/config`.
+2. Ponovno zaženi Home Assistant. S skriptom je nameščen pregledan commit
+   `2f6c18f993a419791c3786371290d69c60e5ae15`.
 3. Odpri **Nastavitve > Naprave in storitve > Dodaj integracijo**.
 4. Izberi način **Endpoint** in vnesi
    `http://LAN-IP-NAS-A:6176`.

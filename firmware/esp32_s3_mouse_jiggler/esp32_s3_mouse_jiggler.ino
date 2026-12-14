@@ -1,19 +1,20 @@
-#include <ArduinoOTA.h>
 #include <BLE.h>
 #include <EspBle.h>
 #include <hid/HIDTypes.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <Update.h>
+#include <SHA2Builder.h>
 #include <USB.h>
 #include <USBHIDMouse.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <esp_system.h>
+#include <esp_ota_ops.h>
 #if __has_include("config.local.h")
 #include "config.local.h"
 #else
-#include "config.example.h"
+#error "Missing config.local.h. Copy config.example.h and configure secrets."
 #endif
 
 USBHIDMouse Mouse;
@@ -104,6 +105,10 @@ unsigned long jiggleIntervalMs = DEFAULT_JIGGLE_INTERVAL_MS;
 int moveDistance = DEFAULT_MOVE_DISTANCE;
 bool firmwareUploadAuthorized = false;
 bool firmwareUploadSucceeded = false;
+SHA256Builder otaHash;
+uint8_t otaSignatureTail[512]{};
+size_t otaSignatureTailSize = 0;
+uint8_t otaCombinedBuffer[HTTP_UPLOAD_BUFLEN + 512]{};
 bool firmwareTransferActive = false;
 bool usbHostActive = false;
 bool findMyEnabled = false;
@@ -112,7 +117,7 @@ bool bluetoothMouseEnabled = false;
 bool bluetoothConnected = false;
 String bluetoothInitialization = "Ni zagnano";
 bool bluetoothPinEnabled = false;
-uint32_t bluetoothPin = 123456;
+uint32_t bluetoothPin = 0;
 uint16_t pairingDurationSeconds = 60;
 unsigned long pairingEndsAt = 0;
 String customDeviceLabel = "HID Mouse";
@@ -120,6 +125,20 @@ EspBle espBleMouse;
 String selectedBluetoothTargets;
 String connectedBleAddresses[3];
 String deviceHostname = "esp32-mouse-jiggler";
+String csrfToken;
+
+constexpr unsigned long fnv1a(const char *text) {
+  unsigned long hash = 2166136261UL;
+  while (*text) {
+    hash ^= static_cast<unsigned char>(*text++);
+    hash *= 16777619UL;
+  }
+  return hash;
+}
+static_assert(fnv1a(AP_PASSWORD) != fnv1a("CHANGE_ME_AP_PASSWORD"),
+              "Replace AP_PASSWORD in config.local.h.");
+static_assert(fnv1a(WEB_PASSWORD) != fnv1a("CHANGE_ME_WEB_PASSWORD"),
+              "Replace WEB_PASSWORD in config.local.h.");
 bool statusLedEnabled = true;
 uint8_t statusLedBrightness = 20;
 uint32_t ledUsbColor = 0x00FF00;
@@ -425,6 +444,9 @@ void sendControlPage() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content=")";
+  page += csrfToken;
+  page += R"(">
   <title>Nastavitve miške</title>
   <style>
     * { box-sizing: border-box; }
@@ -928,9 +950,11 @@ void sendControlPage() {
     ledForm.addEventListener("input", () => {
       clearTimeout(ledSaveTimer);
       ledSaveTimer = setTimeout(() => {
-        fetch("/api/led", {method:"POST", body:new FormData(ledForm)})
+        fetch("/api/led", {method:"POST",
+          headers: {"X-CSRF-Token": document.querySelector('meta[name="csrf-token"]').content},
+          body:new FormData(ledForm)})
           .then(r => { if (!r.ok) throw new Error("LED"); });
-      }, 80);
+      }, 500);
     });
     const mouseForm = document.querySelector("#mouse-settings-form");
     let mouseSaveTimer;
@@ -969,6 +993,8 @@ void sendControlPage() {
         }
         const response = await fetch(endpoint, {
           method: "POST",
+          headers: {"X-CSRF-Token":
+            document.querySelector('meta[name="csrf-token"]').content},
           body: new FormData(form)
         });
         if (!response.ok) {
@@ -995,7 +1021,7 @@ void sendControlPage() {
     }
     document.querySelectorAll("form").forEach(form => {
       if (form.id === "led-form" || form.id === "mouse-settings-form" ||
-          form.id === "bluetooth-targets-form" || form.enctype === "multipart/form-data") {
+          form.id === "bluetooth-targets-form") {
         return;
       }
       form.addEventListener("submit", event => {
@@ -1045,7 +1071,11 @@ void sendControlPage() {
     refreshSystem();
     setInterval(refreshSystem, 2000);
     clearLog.addEventListener("click", async () => {
-      const response = await fetch("/api/log/clear", {method:"POST"});
+      const response = await fetch("/api/log/clear", {
+        method:"POST",
+        headers: {"X-CSRF-Token":
+          document.querySelector('meta[name="csrf-token"]').content}
+      });
       if (response.ok) refreshSystem();
     });
   </script>
@@ -1057,12 +1087,39 @@ void sendControlPage() {
 }
 
 bool authenticateRequest() {
+  if (server.header("Authorization").startsWith("Basic ")) {
+    server.requestAuthentication(DIGEST_AUTH, "Nastavitve miške",
+                                 "Uporabi Digest prijavo.");
+    return false;
+  }
   if (server.authenticate(WEB_USERNAME, WEB_PASSWORD)) {
+    if (!accessPointActive) {
+      server.send(409, "text/plain; charset=utf-8",
+                  "Administracija je dovoljena samo prek rezervne Wi-Fi "
+                  "tocke naprave.");
+      return false;
+    }
+    if (server.method() != HTTP_GET &&
+        server.header("X-CSRF-Token") != csrfToken) {
+      server.send(403, "text/plain; charset=utf-8",
+                  "CSRF token ne obstaja ali ni veljaven.");
+      return false;
+    }
     return true;
   }
 
-  server.requestAuthentication(BASIC_AUTH, "Nastavitve miške",
+  server.requestAuthentication(DIGEST_AUTH, "Nastavitve miške",
                                "Uporabniško ime ali geslo ni pravilno.");
+  return false;
+}
+
+bool requireFallbackAccessPoint() {
+  if (accessPointActive) {
+    return true;
+  }
+  server.send(409, "text/plain; charset=utf-8",
+              "Za spreminjanje skrivnosti se najprej povezi na rezervno Wi-Fi "
+              "točko naprave.");
   return false;
 }
 
@@ -1071,19 +1128,32 @@ void sendFirmwareUploadPage() {
     return;
   }
 
-  server.send(
-      200, "text/html; charset=utf-8",
+  String page =
       "<!doctype html><html lang=sl><meta charset=utf-8>"
       "<meta name=viewport content='width=device-width,initial-scale=1'>"
       "<title>ESP32 firmware</title>"
       "<h1>Posodobitev firmware prek Wi-Fi</h1>"
-      "<p>Izberi .bin datoteko za ESP32-S3. Med prenosom ne prekinjaj "
-      "napajanja; naprava se po uspehu samodejno znova zazene.</p>"
-      "<form method=post action=/update enctype=multipart/form-data>"
-      "<input type=file name=firmware accept='.bin,application/octet-stream' "
+      "<p>Izberi podpisano .signed.bin datoteko za ESP32-S3. Med prenosom ne "
+      "prekinjaj napajanja; nepotrjeni podpis zavrne posodobitev.</p>"
+      "<form id=otaForm enctype=multipart/form-data>"
+      "<input type=file name=firmware accept='.signed.bin,application/octet-stream' "
       "required>"
       "<button type=submit>Namesti posodobitev</button></form>"
-      "<p><a href=/>Nazaj na upravljanje</a></p></html>");
+      "<p id=otaResult></p>"
+      "<script>"
+      "otaForm.addEventListener('submit',async e=>{"
+      "e.preventDefault();"
+      "const r=await fetch('/update',{method:'POST',"
+      "headers:{'X-CSRF-Token':'";
+  page += csrfToken;
+  page +=
+      "'},body:new FormData(otaForm)});"
+      "otaResult.textContent=r.ok?'Posodobitev sprejeta. Naprava se bo "
+      "znova zagnala.':await r.text();"
+      "});"
+      "</script>"
+      "<p><a href=/>Nazaj na upravljanje</a></p></html>";
+  server.send(200, "text/html; charset=utf-8", page);
 }
 
 void startAccessPoint() {
@@ -1166,6 +1236,12 @@ bool startBluetoothMouse() {
   }
 
   espBleMouse.onConnected([](const EspBleConnection &connection) {
+    if (!connection.bonded && pairingEndsAt == 0) {
+      logEvent("WARN", "BLE nov par zavrnjen izven seznanjanja: " +
+                           connection.peerAddress);
+      espBleMouse.disconnect(connection.id);
+      return;
+    }
     if (!bluetoothTargetSelected(connection.peerAddress)) {
       logEvent("WARN", "BLE povezava zavrnjena: " + connection.peerAddress);
       espBleMouse.disconnect(connection.id);
@@ -1247,6 +1323,9 @@ void handleBackupApSettings() {
   if (!authenticateRequest()) {
     return;
   }
+  if (!requireFallbackAccessPoint()) {
+    return;
+  }
   String ssid = server.arg("ap_ssid");
   String password = server.arg("ap_password");
   ssid.trim();
@@ -1309,6 +1388,9 @@ void handleToggle() {
 
 void handleWifiConfiguration() {
   if (!authenticateRequest()) {
+    return;
+  }
+  if (!requireFallbackAccessPoint()) {
     return;
   }
 
@@ -1584,6 +1666,9 @@ void handleBluetoothSettings() {
   preferences.putString("bt_label", label);
   const bool pinEnabled = server.arg("pin_enabled") == "1";
   const String pinText = server.arg("pin");
+  if (pinEnabled && !requireFallbackAccessPoint()) {
+    return;
+  }
   const long pairingSeconds = server.arg("pairing_seconds").toInt();
   if (pinText.length() != 6) {
     server.send(400, "text/plain; charset=utf-8",
@@ -1657,6 +1742,8 @@ void handleBluetoothForget() {
   }
 
   espBleMouse.deleteAllBonds();
+  selectedBluetoothTargets.clear();
+  preferences.putString("bt_targets", selectedBluetoothTargets);
   bluetoothConnected = false;
   for (String &address : connectedBleAddresses) {
     address.clear();
@@ -1711,6 +1798,18 @@ void handleBluetoothTargets() {
 
   selectedBluetoothTargets = targets;
   preferences.putString("bt_targets", selectedBluetoothTargets);
+  for (const String &address : connectedBleAddresses) {
+    if (!address.isEmpty() && !bluetoothTargetSelected(address)) {
+      for (uint16_t index = 0; index < espBleMouse.connectionCount();
+           ++index) {
+        EspBleConnection connection;
+        if (espBleMouse.connection(index, connection) &&
+            connection.peerAddress.equalsIgnoreCase(address)) {
+          espBleMouse.disconnect(connection.id);
+        }
+      }
+    }
+  }
   if (server.uri().startsWith("/api/")) {
     server.send(204);
     return;
@@ -1817,16 +1916,24 @@ void handleReboot() {
 void handleFirmwareUpload() {
   HTTPUpload &upload = server.upload();
 
+  if (!accessPointActive) {
+    server.send(409, "text/plain; charset=utf-8",
+                "OTA je dovoljen samo prek rezervne Wi-Fi tocke.");
+    return;
+  }
   if (upload.status == UPLOAD_FILE_START) {
     firmwareTransferActive = true;
     logEvent("INFO", "OTA posodobitev se je zacela.");
     updateStatusLed();
-    firmwareUploadAuthorized =
-        server.authenticate(WEB_USERNAME, WEB_PASSWORD);
+    firmwareUploadAuthorized = authenticateRequest();
     firmwareUploadSucceeded = false;
+    otaSignatureTailSize = 0;
+    otaHash.begin();
 
     if (!firmwareUploadAuthorized || !Update.begin(UPDATE_SIZE_UNKNOWN)) {
       Update.abort();
+      firmwareTransferActive = false;
+      updateStatusLed();
       return;
     }
   }
@@ -1836,13 +1943,50 @@ void handleFirmwareUpload() {
   }
 
   if (upload.status == UPLOAD_FILE_WRITE) {
-    if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+    uint8_t *combined = otaCombinedBuffer;
+    size_t combinedSize = otaSignatureTailSize + upload.currentSize;
+    memcpy(combined, otaSignatureTail, otaSignatureTailSize);
+    memcpy(combined + otaSignatureTailSize, upload.buf, upload.currentSize);
+    const size_t firmwareBytes =
+        combinedSize > sizeof(otaSignatureTail)
+            ? combinedSize - sizeof(otaSignatureTail)
+            : 0;
+    if (firmwareBytes > 0) {
+      otaHash.add(combined, firmwareBytes);
+      if (Update.write(combined, firmwareBytes) != firmwareBytes) {
+        Update.abort();
+        firmwareTransferActive = false;
+        updateStatusLed();
+        firmwareUploadAuthorized = false;
+        return;
+      }
+    }
+    otaSignatureTailSize = combinedSize - firmwareBytes;
+    memcpy(otaSignatureTail, combined + firmwareBytes,
+           otaSignatureTailSize);
+    if (otaSignatureTailSize > sizeof(otaSignatureTail)) {
       Update.abort();
+      firmwareTransferActive = false;
+      updateStatusLed();
+      firmwareUploadAuthorized = false;
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     firmwareTransferActive = false;
     updateStatusLed();
-    firmwareUploadSucceeded = Update.end(true);
+    otaHash.calculate();
+    UpdaterECDSAVerifier verifier(
+        OTA_PUBLIC_KEY_DER, sizeof(OTA_PUBLIC_KEY_DER), HASH_SHA256);
+    const bool signatureValid =
+        otaSignatureTailSize == sizeof(otaSignatureTail) &&
+        verifier.verify(&otaHash, otaSignatureTail,
+                        otaSignatureTailSize);
+    if (signatureValid) {
+      firmwareUploadSucceeded = Update.end(true);
+    } else {
+      Update.abort();
+      firmwareUploadSucceeded = false;
+      logEvent("ERROR", "OTA podpis ni veljaven.");
+    }
     logEvent(firmwareUploadSucceeded ? "INFO" : "ERROR",
              firmwareUploadSucceeded ? "OTA posodobitev preverjena."
                                      : "OTA posodobitev ni uspela.");
@@ -1857,7 +2001,7 @@ void handleFirmwareUpload() {
 void finishFirmwareUpload() {
   if (!firmwareUploadAuthorized) {
     firmwareUploadAuthorized = false;
-    server.requestAuthentication();
+    server.requestAuthentication(DIGEST_AUTH, "ESP32 firmware update");
     return;
   }
 
@@ -1872,7 +2016,7 @@ void finishFirmwareUpload() {
     ESP.restart();
   } else {
     server.send(500, "text/plain; charset=utf-8",
-                "Posodobitev ni uspela. Preveri .bin datoteko.");
+                "Posodobitev ni uspela. Uporabi veljavno .signed.bin datoteko.");
   }
 }
 
@@ -1914,6 +2058,15 @@ void handleUsbEvent(void *, esp_event_base_t, int32_t eventId,
 }
 
 void setup() {
+  for (size_t index = 0; index < 16; ++index) {
+    const uint8_t value = esp_random() & 0xff;
+    csrfToken += "0123456789ABCDEF"[value >> 4];
+    csrfToken += "0123456789ABCDEF"[value & 0x0f];
+  }
+  static const char *collectedHeaders[] = {"X-CSRF-Token"};
+  server.collectHeaders(collectedHeaders, 1);
+  static_assert(sizeof(OTA_PUBLIC_KEY_DER) > 64,
+                "Configure a valid ECDSA public key in config.local.h.");
   logEvent("INFO", "Zagon firmware " + String(ESP.getSdkVersion()));
   preferences.begin("jiggler", false);
   jigglerEnabled = preferences.getBool("enabled", true);
@@ -1944,11 +2097,12 @@ void setup() {
     deviceHostname = "esp32-mouse-jiggler";
   }
   bluetoothPinEnabled = preferences.getBool("bt_pin_enabled", false);
-  bluetoothPin = preferences.getULong("bt_pin", 123456);
+  bluetoothPin = preferences.getULong("bt_pin", 0);
   pairingDurationSeconds =
       preferences.getUInt("pair_seconds", 60);
-  if (bluetoothPin > 999999) {
-    bluetoothPin = 123456;
+  if (bluetoothPin == 0 || bluetoothPin > 999999) {
+    bluetoothPin = 100000 + (esp_random() % 900000);
+    preferences.putULong("bt_pin", bluetoothPin);
   }
   if (pairingDurationSeconds < 15 ||
       pairingDurationSeconds > 300 ||
@@ -1993,17 +2147,15 @@ void setup() {
     jiggleIntervalMs = DEFAULT_JIGGLE_INTERVAL_MS;
   }
 
-  Mouse.begin();
-  USB.onEvent(handleUsbEvent);
-  USB.productName(transparentDeviceName().c_str());
-  USB.begin();
+  if (!bluetoothMouseEnabled) {
+    Mouse.begin();
+    USB.onEvent(handleUsbEvent);
+    USB.productName(transparentDeviceName().c_str());
+    USB.begin();
+  }
   startBluetoothMouse();
   startFindMyBeacon();
   connectToConfiguredWifi();
-
-  ArduinoOTA.setHostname(deviceHostname.c_str());
-  ArduinoOTA.setPassword(OTA_PASSWORD);
-  ArduinoOTA.begin();
 
   server.on("/", HTTP_GET, []() {
     if (authenticateRequest()) {
@@ -2043,6 +2195,18 @@ void setup() {
   server.begin();
 
   updateStatusLed();
+  if (psramFound()) {
+    logEvent("INFO", "PSRAM inicializiran: " +
+                         String(ESP.getPsramSize() / 1024) + " KiB");
+  } else {
+    logEvent("WARN", "PSRAM ni inicializiran.");
+  }
+  const esp_err_t validApp =
+      esp_ota_mark_app_valid_cancel_rollback();
+  logEvent(validApp == ESP_OK ? "INFO" : "WARN",
+           validApp == ESP_OK
+               ? "Aktivna OTA slika potrjena."
+               : "OTA oznaka je ostala brez spremembe.");
   nextJiggleAt = millis() + 1000;
 }
 
@@ -2058,7 +2222,6 @@ void loop() {
     loopCounterWindowAt = loopNow;
   }
 
-  ArduinoOTA.handle();
   if (bluetoothMouseEnabled) {
     espBleMouse.update();
   }

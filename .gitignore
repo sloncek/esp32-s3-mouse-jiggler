@@ -6,4 +6,7 @@ config.local.h
 *.bin
 *.elf
 *.map
+tools/signing/private/
+tools/signing/*.pem
+tools/signing/*.der
 .DS_Store
